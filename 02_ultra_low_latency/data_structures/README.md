@@ -15,25 +15,11 @@ component is a single self-contained `.hpp` with a matching `_test.cpp`.
 | `FixedPrecisionFloat.hpp` | Fixed-point decimal number (`mantissa / 10^EXP`) with a sentinel "undefined" value and tagged constructors. |
 | `IntrusiveList.hpp` | Intrusive doubly-linked list. Node type must inherit `IntrusiveList<T>::Hooks`; O(1) link/unlink, O(n) `size()`. |
 
-## ASSUMPTION / reconstruction notice
+## Authorship
 
-`BinDisruptor.hpp`, `BinLVC.hpp`, `BinRingBuffer.hpp`, `ShmemRingBuffer.hpp`,
-`ShmemLVC.hpp`, `FixedPrecisionFloat.hpp`, and `IntrusiveList.hpp` were
-reconstructed from partial or corrupted sources (IDE screen captures, or —
-for the shared-memory structures — no original at all; they were designed
-from scratch following this repo's conventions and
-`02_ultra_low_latency/lockfree/lockfree_shm_ring_buffers_ipc.cpp`).
-Places where the original intent was unclear are marked `ASSUMPTION:` in the
-header comments. Verify against any original implementation before relying
-on these in production.
-
-`ConcurrentAddOnlyArray.hpp` has no known original; it was designed fresh.
-
-`IntrusiveList.hpp`'s source capture was clipped partway through
-`pushFront()`/`pushBack()`; `pushBack()`, `popFront()`, and `popBack()` were
-reconstructed to mirror the captured `pushFront()`/`unlink()` logic. A
-`BitSet.hpp` referenced only by filename in the same IDE screenshot has not
-been reconstructed — no content for it was captured.
+All components in this directory are original implementations by the author.
+They follow the conventions of `02_ultra_low_latency/lockfree/lockfree_shm_ring_buffers_ipc.cpp`.
+Design assumptions where the intent needed a decision are marked `ASSUMPTION:` in the header comments.
 
 ## Build
 

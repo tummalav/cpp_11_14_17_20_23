@@ -33,6 +33,7 @@
 #include <cassert>
 #include <cstddef>
 #include <iterator>
+#include <new>
 #include <type_traits>
 #include <utility>
 
