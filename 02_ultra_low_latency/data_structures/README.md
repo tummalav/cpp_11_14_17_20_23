@@ -15,6 +15,7 @@ component is a single self-contained `.hpp` with a matching `_test.cpp`.
 | `FixedPrecisionFloat.hpp` | Fixed-point decimal number (`mantissa / 10^EXP`) with a sentinel "undefined" value and tagged constructors. |
 | `IntrusiveList.hpp` | Intrusive doubly-linked list. Node type must inherit `IntrusiveList<T>::Hooks`; O(1) link/unlink, O(n) `size()`. |
 | `IntrusiveSList.hpp` | Intrusive singly-linked list. Node type must inherit `IntrusiveSList<T>::Hooks`; iterators hold a `T**` link-slot so unlink/insert are O(1) forward-only; `lowerBound()` supports keeping the list ordered. |
+| `FixedSizeString.hpp` | Fixed-capacity string for small constant-width fields (e.g. a country/exchange code); checked construction from `std::string_view`, compile-time-rejected construction from a mismatched-length string literal. |
 
 ## Authorship
 
@@ -40,6 +41,19 @@ Tools) is too old for `<concepts>`/C++20; use Homebrew's LLVM instead:
     -isysroot /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk \
     -Wall -Wextra -Wpedantic -O2 -pthread \
     FixedPrecisionFloat_test.cpp -o /tmp/fpf_test
+```
+
+Tests that pull in more of libc++ (e.g. `<sstream>`, `<unordered_set>`, such as
+`FixedSizeString_test.cpp`) may fail to link against Homebrew LLVM's `clang++`
+with "symbol(s) not found" / missing vtable errors unless its own libc++ is
+selected explicitly:
+
+```bash
+/usr/local/opt/llvm/bin/clang++ -std=c++20 -stdlib=libc++ \
+    -isysroot /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk \
+    -Wall -Wextra -Wpedantic -O2 -pthread \
+    -L/usr/local/opt/llvm/lib/c++ -Wl,-rpath,/usr/local/opt/llvm/lib/c++ \
+    FixedSizeString_test.cpp -o /tmp/fss_test
 ```
 
 All tests pass with no warnings under these flags. The shared-memory and
