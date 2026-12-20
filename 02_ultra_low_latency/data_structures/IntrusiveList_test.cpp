@@ -5,7 +5,10 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <deque>
+#include <random>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 using namespace muse2::util;
@@ -263,6 +266,65 @@ void testFreshlyConstructedNodeIsUnlinked() {
     CHECK(!a.isLinked());
 }
 
+// Hooks is explicitly non-copyable/non-movable: copying or moving a linked
+// node would silently corrupt the list's internal links.
+void testHooksNotCopyableOrMovable() {
+    using Hooks = IntrusiveList<Order>::Hooks;
+    static_assert(!std::is_copy_constructible_v<Hooks>, "Hooks must not be copy-constructible");
+    static_assert(!std::is_move_constructible_v<Hooks>, "Hooks must not be move-constructible");
+    static_assert(!std::is_copy_assignable_v<Hooks>, "Hooks must not be copy-assignable");
+    static_assert(!std::is_move_assignable_v<Hooks>, "Hooks must not be move-assignable");
+    static_assert(!std::is_copy_constructible_v<Order>, "a type with Hooks as a base must not be copy-constructible");
+}
+
+void testConstFrontBack() {
+    IntrusiveList<Order> list;
+    Order a(1), b(2), c(3);
+    list.pushBack(a);
+    list.pushBack(b);
+    list.pushBack(c);
+
+    const IntrusiveList<Order>& clist = list;
+    CHECK(clist.front().id == 1);
+    CHECK(clist.back().id == 3);
+}
+
+// Cross-check size() and iteration order against a reference std::vector through a
+// randomized sequence of pushFront/pushBack/unlink operations.
+void testSizeAndOrderUnderMixedOperations() {
+    IntrusiveList<Order> list;
+    // deque, not vector: Order (via Hooks) is intentionally non-movable, and growing a
+    // vector requires relocating existing elements; deque never relocates on growth.
+    std::deque<Order> storage;
+    for (int i = 0; i < 64; ++i) {
+        storage.emplace_back(i);
+    }
+
+    std::vector<int> reference;  // logical order, mirrors the list
+    std::mt19937 rng(12345);
+
+    for (auto& node : storage) {
+        if (rng() % 2 == 0) {
+            list.pushFront(node);
+            reference.insert(reference.begin(), node.id);
+        } else {
+            list.pushBack(node);
+            reference.push_back(node.id);
+        }
+    }
+    CHECK(list.size() == reference.size());
+    CHECK(ids(list) == reference);
+
+    // Unlink roughly a third of the nodes (every third one still linked) and keep
+    // the reference vector in sync.
+    for (std::size_t i = 0; i < storage.size(); i += 3) {
+        list.unlink(storage[i]);
+        reference.erase(std::find(reference.begin(), reference.end(), storage[i].id));
+    }
+    CHECK(list.size() == reference.size());
+    CHECK(ids(list) == reference);
+}
+
 }  // namespace
 
 int main() {
@@ -280,6 +342,9 @@ int main() {
     testDestructorUnlinksAll();
     testMoveConstructAndAssign();
     testFreshlyConstructedNodeIsUnlinked();
+    testHooksNotCopyableOrMovable();
+    testConstFrontBack();
+    testSizeAndOrderUnderMixedOperations();
 
     if (failures == 0) {
         std::printf("All IntrusiveList tests passed.\n");
