@@ -14,6 +14,7 @@ component is a single self-contained `.hpp` with a matching `_test.cpp`.
 | `ConcurrentAddOnlyArray.hpp` | Fixed-capacity lock-free append-only array (`fetch_add` reservation + release-store publication). |
 | `FixedPrecisionFloat.hpp` | Fixed-point decimal number (`mantissa / 10^EXP`) with a sentinel "undefined" value and tagged constructors. |
 | `IntrusiveList.hpp` | Intrusive doubly-linked list. Node type must inherit `IntrusiveList<T>::Hooks`; O(1) link/unlink, O(n) `size()`. |
+| `IntrusiveSList.hpp` | Intrusive singly-linked list. Node type must inherit `IntrusiveSList<T>::Hooks`; iterators hold a `T**` link-slot so unlink/insert are O(1) forward-only; `lowerBound()` supports keeping the list ordered. |
 
 ## Authorship
 
