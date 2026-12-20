@@ -17,6 +17,8 @@ component is a single self-contained `.hpp` with a matching `_test.cpp`.
 | `IntrusiveSList.hpp` | Intrusive singly-linked list. Node type must inherit `IntrusiveSList<T>::Hooks`; iterators hold a `T**` link-slot so unlink/insert are O(1) forward-only; `lowerBound()` supports keeping the list ordered. |
 | `FixedSizeString.hpp` | Fixed-capacity string for small constant-width fields (e.g. a country/exchange code); checked construction from `std::string_view`, compile-time-rejected construction from a mismatched-length string literal. |
 | `FixedCapacityLockingQueue.hpp` | Bounded, blocking MPMC queue (mutex + condition variables) with a `shutdown()` that wakes every blocked `push()`/`pop()`; `pop()`/`lookupFront()` support an optional timeout, plus a non-blocking `nonBlockingPopIf()`. |
+| `KeyIndexMap.hpp` | Append-only map from key to a dense, stable integer index, backed by a single raw memory block shareable across processes; each attached handle keeps its own `unordered_map` lookup cache that lazily absorbs keys appended by any other handle. |
+| `SpinMutex.hpp` | Minimal test-and-test-and-set spinlock satisfying the `Lockable` requirements (drop-in for `std::mutex` with `std::scoped_lock`/`std::lock_guard`); used internally by `KeyIndexMap.hpp`. |
 
 ## Authorship
 
