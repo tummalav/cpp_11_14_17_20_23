@@ -16,6 +16,7 @@ component is a single self-contained `.hpp` with a matching `_test.cpp`.
 | `IntrusiveList.hpp` | Intrusive doubly-linked list. Node type must inherit `IntrusiveList<T>::Hooks`; O(1) link/unlink, O(n) `size()`. |
 | `IntrusiveSList.hpp` | Intrusive singly-linked list. Node type must inherit `IntrusiveSList<T>::Hooks`; iterators hold a `T**` link-slot so unlink/insert are O(1) forward-only; `lowerBound()` supports keeping the list ordered. |
 | `FixedSizeString.hpp` | Fixed-capacity string for small constant-width fields (e.g. a country/exchange code); checked construction from `std::string_view`, compile-time-rejected construction from a mismatched-length string literal. |
+| `FixedCapacityLockingQueue.hpp` | Bounded, blocking MPMC queue (mutex + condition variables) with a `shutdown()` that wakes every blocked `push()`/`pop()`; `pop()`/`lookupFront()` support an optional timeout, plus a non-blocking `nonBlockingPopIf()`. |
 
 ## Authorship
 
