@@ -1,17 +1,8 @@
 //
-// BinLVC: binary last-value cache.
+// Created by Krapa Haritha on 20/12/26.
 //
-// Holds one fixed-size binary record per key and always exposes the latest one.
-// A seqlock per key gives lock-free reads: readers never block the writer and
-// always receive a consistent snapshot (they retry if they overlap a write).
-//
-// Contract:
-//   - One writer per key (e.g. one feed handler per instrument). Any number of readers.
-//   - setCapacity() must be called before any write/read.
-//   - Records are plain-old-data (trivially copyable); they are copied byte-wise.
-//
-// Note: the byte copy races with concurrent readers by design (seqlock pattern).
-// Readers discard torn copies via the sequence check.
+// Rebuilt from the readable fragments of "BinLVC.cpp" (repo root).
+// Parts not present in the fragments are marked "NOT IN SOURCE".
 //
 #pragma once
 
@@ -19,148 +10,333 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
-#include <memory>
+#include <functional>
 #include <new>
-#include <stdlib.h>  // posix_memalign
+#include <tuple>
+#include <type_traits>
+#include <utility>
 
 namespace muse2::util {
 
+// NOT IN SOURCE: placement tags (ShmemTypes.hpp is not present).
+struct Local {};
+struct SharedNew {};
+
+// NOT IN SOURCE: helpers for util::isOdd and util::fastRoundUpToMultipleof referenced by the source.
 namespace detail {
 
-inline constexpr std::size_t kLvcCacheLine = 64;
+inline constexpr bool isOdd(std::uint32_t value) noexcept { return (value & 1U) != 0; }
 
-struct LvcAlignedFree {
-    void operator()(void* p) const noexcept { std::free(p); }
-};
-
-inline constexpr std::size_t alignUpLvc(std::size_t value, std::size_t alignment) noexcept {
+inline constexpr std::size_t alignUp(std::size_t value, std::size_t alignment) noexcept {
     return (value + alignment - 1) & ~(alignment - 1);
-}
-
-inline void lvcCpuRelax() noexcept {
-#if defined(__x86_64__) || defined(__i386__)
-    __builtin_ia32_pause();
-#elif defined(__aarch64__)
-    asm volatile("yield" ::: "memory");
-#else
-    std::atomic_signal_fence(std::memory_order_seq_cst);
-#endif
 }
 
 }  // namespace detail
 
+/**
+ * @brief One writer multiple reader binary LVC.
+ * @tparam OBJ_ALIGNMENT Alignment of the object bytes in each element.
+ */
+template <std::size_t OBJ_ALIGNMENT = 1>
 class BinLVC {
 public:
-    using Index = std::int64_t;
-    using ElementSize = std::int64_t;
+    using Index = std::int32_t;
+
+    using SeqNo = std::int64_t;
+
+private:
+    struct Element {
+        std::atomic<SeqNo> seqNo{0};
+
+        // Seqlock word: odd while locked, even otherwise.
+        std::atomic<std::uint32_t> lsec{0};
+
+        std::atomic<bool> filled{false};
+
+        // NOLINTNEXTLINE(readability-identifier-naming)
+        [[nodiscard]] bool is_locked() const noexcept { return detail::isOdd(lsec.load(std::memory_order_acquire)); }
+
+        // NOLINTNEXTLINE(readability-identifier-naming)
+        [[nodiscard]] bool try_lock() noexcept {
+            auto expectedValue = lsec.load(std::memory_order_acquire);
+            if (detail::isOdd(expectedValue)) {
+                expectedValue += 1;
+            }
+            const auto desiredValue = expectedValue + 1;
+            return lsec.compare_exchange_strong(expectedValue, desiredValue, std::memory_order_release,
+                                                std::memory_order_relaxed);
+        }
+
+        // NOLINTNEXTLINE(readability-identifier-naming)
+        void lock() noexcept {
+            auto expectedValue = lsec.load(std::memory_order_acquire);
+            if (detail::isOdd(expectedValue)) {
+                expectedValue += 1;
+            }
+            auto desiredValue = expectedValue + 1;
+            while (!lsec.compare_exchange_weak(expectedValue, desiredValue, std::memory_order_release,
+                                               std::memory_order_relaxed)) {
+                if (detail::isOdd(expectedValue)) {
+                    expectedValue += 1;
+                }
+                desiredValue = expectedValue + 1;
+            }
+        }
+
+        void unlock() noexcept {
+            [[maybe_unused]] const auto lastValue = lsec.fetch_add(1, std::memory_order_release);
+            assert(detail::isOdd(lastValue));
+        }
+
+        [[nodiscard]] bool isFilled() const noexcept { return filled.load(std::memory_order_acquire); }
+
+        void setFilled(bool value) noexcept { filled.exchange(value, std::memory_order_release); }
+
+        [[nodiscard]] SeqNo getSeqNo() const noexcept { return seqNo.load(std::memory_order_acquire); }
+
+        SeqNo incrementSeqNo() noexcept { return seqNo.fetch_add(1, std::memory_order_release) + 1; }
+
+        // Object bytes start at a fixed offset after the header (see kObjOffset in BinLVC).
+        [[nodiscard]] std::byte* objMem() noexcept {
+            return reinterpret_cast<std::byte*>(this) + kObjOffset;
+        }
+
+        [[nodiscard]] const std::byte* objMem() const noexcept {
+            return reinterpret_cast<const std::byte*>(this) + kObjOffset;
+        }
+
+        template <typename TFunc>
+            requires std::is_invocable_v<TFunc, const void*>
+        std::tuple<bool, SeqNo> read(const TFunc& copyFunc) const noexcept(std::is_nothrow_invocable_v<TFunc, const void*>) {
+            std::uint32_t r1 = 0;
+            std::uint32_t r2 = 0;
+            SeqNo seqNoReturn = 0;
+            bool filledReturn = false;
+            do {
+                do {
+                    r1 = lsec.load(std::memory_order_acquire);
+                } while (detail::isOdd(r1));
+                seqNoReturn = seqNo.load(std::memory_order_acquire);
+                filledReturn = filled.load(std::memory_order_acquire);
+                if (filledReturn) {
+                    copyFunc(static_cast<const void*>(objMem()));
+                }
+                std::atomic_thread_fence(std::memory_order_acquire);  // NOT IN SOURCE
+                r2 = lsec.load(std::memory_order_relaxed);             // NOT IN SOURCE
+            } while (r1 != r2);  // NOT IN SOURCE: retry if a write overlapped the copy
+            return {filledReturn, seqNoReturn};
+        }
+
+        // NOT IN SOURCE: body. Locks, copies the value, marks filled and bumps the sequence number.
+        template <typename TFunc>
+            requires std::is_nothrow_invocable_v<TFunc, void*>
+        SeqNo write(const TFunc& func) noexcept {
+            lock();
+            std::invoke(func, static_cast<void*>(objMem()));
+            setFilled(true);
+            const SeqNo seq = incrementSeqNo();
+            unlock();
+            return seq;
+        }
+
+        // NOT IN SOURCE: body. Locks, marks not filled and bumps the sequence number.
+        SeqNo clear() noexcept {
+            lock();
+            setFilled(false);
+            const SeqNo seq = incrementSeqNo();
+            unlock();
+            return seq;
+        }
+    };
+
+    // Byte offset of the object within an element.
+    static constexpr std::size_t kObjOffset = detail::alignUp(sizeof(Element), OBJ_ALIGNMENT);
+
+    struct Storage {
+        Index capacity;
+        std::int32_t objSize;
+        alignas(Element) std::byte elementsMem[1];  // elements follow; sized at allocation
+    };
+
+public:
+    static constexpr std::size_t REQUIRED_STORAGE_ALIGNMENT = alignof(Storage);
+
+    static constexpr std::size_t calcElementSize(std::int32_t objSize) noexcept {
+        return detail::alignUp(kObjOffset + static_cast<std::size_t>(objSize), alignof(Element));
+    }
+
+    static std::size_t calcRequiredMemSize(Index capacity, std::int32_t maxObjSize) noexcept {
+        return detail::alignUp(offsetof(Storage, elementsMem) +
+                                   calcElementSize(maxObjSize) * static_cast<std::size_t>(capacity),
+                               alignof(Storage));
+    }
+
+    class ReadHandle {
+    public:
+        ReadHandle() = default;
+
+        ReadHandle(const ReadHandle&) = default;
+
+        ReadHandle(ReadHandle&&) noexcept = default;
+
+        ~ReadHandle() = default;
+
+        ReadHandle& operator=(const ReadHandle&) = default;
+
+        ReadHandle& operator=(ReadHandle&&) noexcept = default;
+
+        [[nodiscard]] operator bool() const { return m_elemPtr != nullptr; }  // NOLINT (google-explicit-constructor)
+
+        template <typename TFunc>
+            requires std::is_invocable_v<TFunc, const void*>
+        std::tuple<bool, SeqNo> read(const TFunc& copyFunc) const noexcept(std::is_nothrow_invocable_v<TFunc, const void*>) {
+            return m_elemPtr->read(copyFunc);
+        }
+
+        // NOLINTNEXTLINE(readability-identifier-naming)
+        [[nodiscard]] bool is_locked() const noexcept { return m_elemPtr->is_locked(); }
+
+        [[nodiscard]] bool isFilled() const noexcept { return m_elemPtr->isFilled(); }
+
+        [[nodiscard]] SeqNo getSeqNo() const noexcept { return m_elemPtr->getSeqNo(); }
+
+    protected:
+        explicit ReadHandle(const Element* elemPtr) : m_elemPtr(elemPtr) {}
+
+        const Element* m_elemPtr = nullptr;
+
+        friend class BinLVC;
+    };
+
+    class WriteHandle {
+    public:
+        WriteHandle() = default;
+
+        WriteHandle(const WriteHandle&) = default;
+
+        WriteHandle(WriteHandle&&) noexcept = default;
+
+        ~WriteHandle() = default;
+
+        WriteHandle& operator=(const WriteHandle&) = default;
+
+        WriteHandle& operator=(WriteHandle&&) noexcept = default;
+
+        [[nodiscard]] operator bool() const { return m_elemPtr != nullptr; }  // NOLINT (google-explicit-constructor)
+
+        // NOLINTNEXTLINE(readability-identifier-naming)
+        [[nodiscard]] bool is_locked() const { return m_elemPtr->is_locked(); }
+
+        // NOLINTNEXTLINE(readability-identifier-naming)
+        [[nodiscard]] bool try_lock() { return m_elemPtr->try_lock(); }
+
+        // NOLINTNEXTLINE(readability-identifier-naming)
+        void lock() noexcept { m_elemPtr->lock(); }
+
+        void unlock() noexcept { m_elemPtr->unlock(); }
+
+        void* getObjMem() noexcept { return m_elemPtr->objMem(); }
+
+        const void* getObjMem() const noexcept { return m_elemPtr->objMem(); }
+
+        template <typename TFunc>
+            requires std::is_invocable_v<TFunc, const void*>
+        std::tuple<bool, SeqNo> read(const TFunc& copyFunc) const noexcept(std::is_nothrow_invocable_v<TFunc, const void*>) {
+            return m_elemPtr->read(copyFunc);
+        }
+
+        SeqNo clear() noexcept { return m_elemPtr->clear(); }
+
+        template <typename TFunc>
+            requires std::is_nothrow_invocable_v<TFunc, void*>
+        SeqNo write(const TFunc& func) noexcept {
+            return m_elemPtr->write(func);
+        }
+
+        [[nodiscard]] bool isFilled() const noexcept { return m_elemPtr->isFilled(); }
+
+        void setFilled(bool filled) noexcept { m_elemPtr->setFilled(filled); }
+
+        [[nodiscard]] SeqNo getSeqNo() const noexcept { return m_elemPtr->getSeqNo(); }
+
+        SeqNo incrementSeqNo() noexcept { return m_elemPtr->incrementSeqNo(); }
+
+    protected:
+        explicit WriteHandle(Element* elemPtr) : m_elemPtr(elemPtr) {}
+
+        Element* m_elemPtr = nullptr;
+
+        friend class BinLVC;
+    };
 
     BinLVC() = default;
+
+    // Allocates storage owned by this object.
+    BinLVC(Local, Index capacity, std::int32_t maxObjSize) noexcept : m_elemSize(calcElementSize(maxObjSize)) {
+        assert(capacity > 0);
+        assert(maxObjSize > 0);
+        m_storagePtr = static_cast<Storage*>(
+            ::operator new(calcRequiredMemSize(capacity, maxObjSize), std::align_val_t{alignof(Storage)}));
+        m_ownStorage = true;
+        initializeStorage(capacity, maxObjSize);
+    }
+
+    // Uses caller-provided memory (e.g. shared memory). Not freed by this object.
+    BinLVC(SharedNew, void* mem, Index capacity, std::int32_t maxObjSize) noexcept
+        : m_elemSize(calcElementSize(maxObjSize)) {
+        assert(mem);
+        assert(capacity > 0);
+        assert(maxObjSize > 0);
+        m_storagePtr = static_cast<Storage*>(mem);
+        m_ownStorage = false;
+        initializeStorage(capacity, maxObjSize);
+    }
+
     BinLVC(const BinLVC&) = delete;
+
     BinLVC(BinLVC&&) = delete;
+
     BinLVC& operator=(const BinLVC&) = delete;
+
     BinLVC& operator=(BinLVC&&) = delete;
-    ~BinLVC() = default;
 
-    /**
-     * @brief Allocates storage for keyCount records of elementSize bytes each.
-     *        Every key starts empty (no value). Must be called once, before use.
-     */
-    void setCapacity(ElementSize elementSize, Index keyCount) {
-        assert(elementSize > 0 && keyCount > 0);
-        assert(m_keyCount == 0 && "setCapacity() may only be called once");
-
-        const auto size = static_cast<std::size_t>(elementSize);
-        const auto count = static_cast<std::size_t>(keyCount);
-        const std::size_t stride = detail::alignUpLvc(size, detail::kLvcCacheLine);
-
-        void* mem = nullptr;
-        if (posix_memalign(&mem, detail::kLvcCacheLine, stride * count) != 0) {
-            throw std::bad_alloc();
+    // NOT IN SOURCE: release owned storage.
+    ~BinLVC() {
+        if (m_ownStorage && m_storagePtr != nullptr) {
+            ::operator delete(m_storagePtr, std::align_val_t{alignof(Storage)});
         }
-        m_data.reset(static_cast<std::byte*>(mem));
-        m_seq = std::make_unique<SeqSlot[]>(count);  // each SeqSlot is cache-line aligned
-        m_elementSize = elementSize;
-        m_stride = stride;
-        m_keyCount = keyCount;
     }
 
-    [[nodiscard]] Index getKeyCount() const noexcept { return m_keyCount; }
-    [[nodiscard]] ElementSize getElementSize() const noexcept { return m_elementSize; }
-
-    /** @return true if the key has been written at least once. */
-    [[nodiscard]] bool hasValue(Index key) const noexcept {
-        checkKey(key);
-        return m_seq[slotIndex(key)].seq.load(std::memory_order_acquire) != 0;
+    // NOT IN SOURCE: handle access by key index.
+    [[nodiscard]] WriteHandle getWriteHandle(Index index) noexcept {
+        assert(index >= 0 && index < m_storagePtr->capacity);
+        return WriteHandle(elementAt(index));
     }
 
-    /**
-     * @brief Publishes a new value for key. Single writer per key.
-     * @param src Pointer to elementSize bytes.
-     */
-    void write(Index key, const void* src) noexcept {
-        checkKey(key);
-        assert(src != nullptr);
-        SeqSlot& slot = m_seq[slotIndex(key)];
-
-        // Only the single writer modifies seq, so a relaxed read of the current value is safe.
-        const std::uint64_t s = slot.seq.load(std::memory_order_relaxed);
-        slot.seq.store(s + 1, std::memory_order_relaxed);        // odd: write in progress
-        std::atomic_thread_fence(std::memory_order_release);
-        std::memcpy(dataPtr(key), src, static_cast<std::size_t>(m_elementSize));
-        slot.seq.store(s + 2, std::memory_order_release);        // even: write complete
-    }
-
-    /**
-     * @brief Copies the latest value for key into dst. Lock-free; retries on overlap with a write.
-     * @param dst Destination buffer of at least elementSize bytes.
-     * @return false if the key has never been written; true otherwise (dst holds a consistent value).
-     */
-    [[nodiscard]] bool read(Index key, void* dst) const noexcept {
-        checkKey(key);
-        assert(dst != nullptr);
-        const SeqSlot& slot = m_seq[slotIndex(key)];
-
-        while (true) {
-            const std::uint64_t before = slot.seq.load(std::memory_order_acquire);
-            if (before == 0) {
-                return false;  // never written
-            }
-            if (before & 1U) {  // write in progress
-                detail::lvcCpuRelax();
-                continue;
-            }
-            std::memcpy(dst, dataPtr(key), static_cast<std::size_t>(m_elementSize));
-            std::atomic_thread_fence(std::memory_order_acquire);
-            if (slot.seq.load(std::memory_order_relaxed) == before) {
-                return true;  // no write overlapped the copy
-            }
-        }
+    [[nodiscard]] ReadHandle getReadHandle(Index index) const noexcept {
+        assert(index >= 0 && index < m_storagePtr->capacity);
+        return ReadHandle(elementAt(index));
     }
 
 private:
-    struct alignas(detail::kLvcCacheLine) SeqSlot {
-        std::atomic<std::uint64_t> seq{0};  // 0 = never written; odd = write in progress; even = stable
-    };
-
-    void checkKey(Index key) const noexcept {
-        assert(m_keyCount > 0 && "setCapacity() not called");
-        assert(key >= 0 && key < m_keyCount);
-        (void)key;
+    // NOT IN SOURCE: placement-constructs the elements in the storage.
+    void initializeStorage(Index capacity, std::int32_t maxObjSize) noexcept {
+        m_storagePtr->capacity = capacity;
+        m_storagePtr->objSize = maxObjSize;
+        for (Index i = 0; i < capacity; ++i) {
+            new (elementAt(i)) Element{};
+        }
     }
 
-    [[nodiscard]] std::size_t slotIndex(Index key) const noexcept { return static_cast<std::size_t>(key); }
-
-    [[nodiscard]] std::byte* dataPtr(Index key) const noexcept {
-        return m_data.get() + static_cast<std::size_t>(key) * m_stride;
+    // NOT IN SOURCE: address of element i.
+    [[nodiscard]] Element* elementAt(Index index) const noexcept {
+        auto* base = reinterpret_cast<std::byte*>(m_storagePtr) + offsetof(Storage, elementsMem);
+        return reinterpret_cast<Element*>(base + static_cast<std::size_t>(index) * m_elemSize);
     }
 
-    std::unique_ptr<std::byte, detail::LvcAlignedFree> m_data;
-    std::unique_ptr<SeqSlot[]> m_seq;
-    ElementSize m_elementSize = 0;
-    std::size_t m_stride = 0;
-    Index m_keyCount = 0;
+    Storage* m_storagePtr = nullptr;
+    std::size_t m_elemSize = 0;
+    bool m_ownStorage = false;
 };
 
 }  // namespace muse2::util

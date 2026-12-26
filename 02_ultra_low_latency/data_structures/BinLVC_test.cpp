@@ -11,6 +11,7 @@
 #include <vector>
 
 using muse2::util::BinLVC;
+using muse2::util::Local;
 
 namespace {
 
@@ -35,48 +36,53 @@ struct Wide {
 };
 
 void testSingleThreaded() {
-    BinLVC lvc;
-    lvc.setCapacity(sizeof(Quote), 3);
-    check(lvc.getKeyCount() == 3, "key count");
-    check(lvc.getElementSize() == static_cast<BinLVC::ElementSize>(sizeof(Quote)), "element size");
+    BinLVC<> lvc(Local{}, 3, static_cast<std::int32_t>(sizeof(Quote)));
 
+    auto r0 = lvc.getReadHandle(0);
+    auto w0 = lvc.getWriteHandle(0);
     Quote out{};
-    check(!lvc.hasValue(0), "empty key has no value");
-    check(!lvc.read(0, &out), "read of never-written key returns false");
+
+    check(!r0.isFilled(), "empty key is not filled");
+    check(!std::get<0>(r0.read([&](const void* p) noexcept { std::memcpy(&out, p, sizeof out); })),
+          "read of never-written key reports not filled");
 
     Quote q1{1, ~std::uint64_t{1}};
-    lvc.write(0, &q1);
-    check(lvc.hasValue(0), "written key has value");
-    check(lvc.read(0, &out) && out.seq == 1 && out.check == ~std::uint64_t{1}, "read back first value");
+    w0.write([&q1](void* p) noexcept { std::memcpy(p, &q1, sizeof q1); });
+    check(r0.isFilled(), "written key is filled");
+    auto [ok1, seq1] = r0.read([&](const void* p) noexcept { std::memcpy(&out, p, sizeof out); });
+    check(ok1 && seq1 == 1 && out.seq == 1 && out.check == ~std::uint64_t{1}, "read back first value");
 
     Quote q2{2, ~std::uint64_t{2}};
-    lvc.write(0, &q2);  // overwrite keeps only the latest
-    check(lvc.read(0, &out) && out.seq == 2, "latest value wins");
+    w0.write([&q2](void* p) noexcept { std::memcpy(p, &q2, sizeof q2); });
+    auto [ok2, seq2] = r0.read([&](const void* p) noexcept { std::memcpy(&out, p, sizeof out); });
+    check(ok2 && seq2 == 2 && out.seq == 2, "latest value wins");
 
     // Keys are independent.
-    check(!lvc.hasValue(1) && !lvc.hasValue(2), "other keys untouched");
-    Quote q3{30, ~std::uint64_t{30}};
-    lvc.write(2, &q3);
-    check(lvc.read(2, &out) && out.seq == 30, "key 2 value");
-    check(lvc.read(0, &out) && out.seq == 2, "key 0 unaffected by key 2");
-    check(!lvc.read(1, &out), "key 1 still empty");
+    check(!lvc.getReadHandle(1).isFilled() && !lvc.getReadHandle(2).isFilled(), "other keys untouched");
 
-    // Repeated reads are stable and non-destructive.
-    for (int i = 0; i < 100; ++i) {
-        check(lvc.read(0, &out) && out.seq == 2, "repeated read stable");
-    }
+    // Locking.
+    auto w1 = lvc.getWriteHandle(1);
+    check(w1.try_lock(), "try_lock on unlocked key succeeds");
+    check(w1.is_locked(), "key reports locked");
+    check(!w1.try_lock(), "try_lock on locked key fails");
+    w1.unlock();
+    check(!w1.is_locked(), "key unlocked");
+
+    // Clear.
+    w0.clear();
+    check(!r0.isFilled(), "clear removes filled flag");
 }
 
 void testWideRecord() {
-    BinLVC lvc;
-    lvc.setCapacity(sizeof(Wide), 2);
+    BinLVC<> lvc(Local{}, 2, static_cast<std::int32_t>(sizeof(Wide)));
     Wide w{};
     w.seq = 7;
     for (auto& f : w.fill) f = 7;
-    lvc.write(1, &w);
+    lvc.getWriteHandle(1).write([&w](void* p) noexcept { std::memcpy(p, &w, sizeof w); });
 
     Wide out{};
-    check(lvc.read(1, &out), "wide read succeeds");
+    auto [ok, seq] = lvc.getReadHandle(1).read([&](const void* p) noexcept { std::memcpy(&out, p, sizeof out); });
+    check(ok, "wide read succeeds");
     bool allEqual = out.seq == 7;
     for (auto f : out.fill) allEqual = allEqual && f == 7;
     check(allEqual, "wide record copied intact");
@@ -88,8 +94,7 @@ void testConcurrent() {
     constexpr std::uint64_t kWrites = 300'000;
     constexpr int kReaders = 3;
 
-    BinLVC lvc;
-    lvc.setCapacity(sizeof(Wide), kKeys);
+    BinLVC<> lvc(Local{}, kKeys, static_cast<std::int32_t>(sizeof(Wide)));
 
     std::atomic<bool> torn{false};
     std::atomic<bool> nonMonotonic{false};
@@ -98,11 +103,12 @@ void testConcurrent() {
     std::vector<std::thread> writers;
     for (int k = 0; k < kKeys; ++k) {
         writers.emplace_back([&lvc, k] {
+            auto handle = lvc.getWriteHandle(k);
             Wide w{};
             for (std::uint64_t i = 1; i <= kWrites; ++i) {
                 w.seq = i;
                 for (auto& f : w.fill) f = i;
-                lvc.write(k, &w);
+                handle.write([&w](void* p) noexcept { std::memcpy(p, &w, sizeof w); });
             }
         });
     }
@@ -110,18 +116,19 @@ void testConcurrent() {
     std::vector<std::thread> readers;
     for (int r = 0; r < kReaders; ++r) {
         readers.emplace_back([&, r] {
-            const int key = r % kKeys;
+            auto handle = lvc.getReadHandle(r % kKeys);
             std::uint64_t last = 0;
             Wide out{};
             while (!done.load(std::memory_order_acquire)) {
-                if (!lvc.read(key, &out)) {
+                auto [ok, seq] = handle.read([&](const void* p) noexcept { std::memcpy(&out, p, sizeof out); });
+                if (!ok) {
                     continue;
                 }
-                bool ok = true;
-                for (auto f : out.fill) ok = ok && f == out.seq;
-                if (!ok) torn.store(true);
-                if (out.seq < last) nonMonotonic.store(true);
-                last = out.seq;
+                bool consistent = true;
+                for (auto f : out.fill) consistent = consistent && f == out.seq;
+                if (!consistent) torn.store(true);
+                if (static_cast<std::uint64_t>(seq) < last) nonMonotonic.store(true);
+                last = static_cast<std::uint64_t>(seq);
             }
         });
     }
@@ -133,9 +140,10 @@ void testConcurrent() {
     check(!torn.load(), "no torn reads under concurrent writes");
     check(!nonMonotonic.load(), "readers see non-decreasing sequence");
 
-    Wide last{};
     for (int k = 0; k < kKeys; ++k) {
-        check(lvc.read(k, &last) && last.seq == kWrites, "final value is the last write");
+        Wide last{};
+        auto [ok, seq] = lvc.getReadHandle(k).read([&](const void* p) noexcept { std::memcpy(&last, p, sizeof last); });
+        check(ok && last.seq == kWrites, "final value is the last write");
     }
 }
 
