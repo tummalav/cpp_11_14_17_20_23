@@ -1,129 +1,149 @@
 //
-// BinRingBuffer: bounded lock-free SPSC ring buffer of fixed-size binary records.
+// BinRingBuffer: multiple writers, multiple readers, bounded, non-blocking
+// ring buffer with binary semantic.
 //
-// Contract:
-//   - Exactly one producer thread calls tryPush(); exactly one consumer thread calls tryPop().
-//   - Never blocks, never allocates after setCapacity(). Suitable for hot paths.
-//   - Records are copied byte-wise (trivially copyable data).
+// Reconstructed from source pasted into this file (originally scrambled by an
+// OCR/screenshot paste). Logic, member names, and order are preserved as given;
+// only formatting and obvious OCR typos (e.g. "vint32_t" -> std::int32_t,
+// smart quotes, broken identifiers) were corrected.
 //
-// Design:
-//   - Capacity is rounded up to a power of two so indexing is a mask.
-//   - head (producer) and tail (consumer) live on separate cache lines.
-//   - Each side caches the other side's index and only reloads it when the
-//     cached value says the buffer looks full/empty.
-//   - Acquire/release ordering on head/tail publishes the copied bytes.
+// NOTE: "ShmemTypes.hpp" is an external dependency not included in the pasted
+// source. It must declare the placement tag types used below:
+//   Local, SharedNew, SharedResume, SharedAttach
 //
 #pragma once
+
+#include "ShmemTypes.hpp"
 
 #include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <memory>
 
 namespace muse2::util {
 
+/**
+ * @brief Multiple writers, multiple readers, bounded, non-blocking ring buffer
+ *        with binary semantic.
+ */
 class BinRingBuffer {
 public:
-    using ElementSize = std::size_t;
+    enum class ReadStatus {
+        OK,
+        NO_DATA,
+        TOO_SLOW
+    };
 
-    static constexpr std::size_t kCacheLine = 64;
+    using Cookie = std::int64_t;
 
-    BinRingBuffer() = default;
+    static std::int32_t calcRingBufSize(std::int32_t objSize, std::int32_t capacity) {
+        return sizeof(Ring) + objSize * capacity;
+    }
+
+    BinRingBuffer() noexcept;
+    BinRingBuffer(Local, std::int32_t objSize, std::int32_t capacity) noexcept;
+    BinRingBuffer(SharedNew, void* buf, std::int32_t objSize, std::int32_t capacity) noexcept;
+    BinRingBuffer(SharedResume, void* buf, std::int32_t objSize, std::int32_t capacity);
+    BinRingBuffer(SharedAttach, void* buf) noexcept;
     BinRingBuffer(const BinRingBuffer&) = delete;
-    BinRingBuffer(BinRingBuffer&&) = delete;
-    BinRingBuffer& operator=(const BinRingBuffer&) = delete;
-    BinRingBuffer& operator=(BinRingBuffer&&) = delete;
-    ~BinRingBuffer() = default;
+    BinRingBuffer(BinRingBuffer&&) noexcept;
+    ~BinRingBuffer() noexcept { cleanup(); }
 
-    /**
-     * @brief Allocates the ring. Must be called once, before use.
-     * @param elementSize Bytes per record (> 0).
-     * @param minCapacity Minimum number of records; rounded up to a power of two (> 0).
-     */
-    void setCapacity(ElementSize elementSize, std::size_t minCapacity) {
-        assert(elementSize > 0 && minCapacity > 0);
-        assert(m_capacity == 0 && "setCapacity() may only be called once");
+    BinRingBuffer& operator=(const BinRingBuffer& o) = delete;
+    BinRingBuffer& operator=(BinRingBuffer&& o) noexcept;
 
-        std::size_t cap = 1;
-        while (cap < minCapacity) {
-            cap <<= 1U;
+    [[nodiscard]] bool isInitialized() const noexcept { return m_ringPtr != nullptr; }
+    [[nodiscard]] std::int32_t getObjSize() const noexcept { return m_objSize; }
+    [[nodiscard]] std::int32_t getCapacity() const noexcept { return m_capacity; }
+    [[nodiscard]] void* getBuffer() noexcept { return static_cast<void*>(m_ringPtr); }
+
+    void push(const void* valPtr) noexcept {
+        assert(isInitialized());
+        std::int64_t seq =
+            __atomic_fetch_add(&(m_ringPtr->tail), /*val=*/1, /*memorder=*/__ATOMIC_RELAXED) + m_capacity;
+        std::memcpy(/*dest=*/m_ringPtr->buf + (seq % m_capacity) * m_objSize, valPtr, m_objSize);
+        std::int64_t prevSeq;
+        do {
+            prevSeq = seq - 1;
+        } while (!__atomic_compare_exchange(/*ptr=*/&m_ringPtr->head, &prevSeq, /*desired=*/&seq,
+                                             /*weak=*/false, /*success_memorder=*/__ATOMIC_RELEASE,
+                                             /*failure_memorder=*/__ATOMIC_RELAXED));
+    }
+
+    // TODO: copyIn must not throw
+    template <typename TFunc>
+    void push(const TFunc& copyIn) noexcept {
+        static_assert(noexcept(copyIn(static_cast<void*>(m_ringPtr->buf))));
+        assert(isInitialized());
+        std::int64_t seq =
+            __atomic_fetch_add(&(m_ringPtr->tail), /*val=*/1, /*memorder=*/__ATOMIC_RELAXED) + m_capacity;
+        copyIn(static_cast<void*>(m_ringPtr->buf + (seq % m_capacity) * m_objSize));
+        std::int64_t prevSeq;
+        do {
+            prevSeq = seq - 1;
+        } while (!__atomic_compare_exchange(/*ptr=*/&m_ringPtr->head, &prevSeq, /*desired=*/&seq,
+                                             /*weak=*/false, /*success_memorder=*/__ATOMIC_RELEASE,
+                                             /*failure_memorder=*/__ATOMIC_RELAXED));
+    }
+
+    [[nodiscard]] Cookie startRead() const noexcept {
+        assert(isInitialized());
+        return m_ringPtr->head;
+    }
+
+    [[nodiscard]] ReadStatus read(void* buf, Cookie& cookie) const noexcept {
+        assert(isInitialized());
+        const std::int64_t expSeq = cookie + 1;
+        const std::int64_t head = __atomic_load_n(&m_ringPtr->head, /*memorder=*/__ATOMIC_ACQUIRE);
+        if (expSeq > head) {
+            return ReadStatus::NO_DATA;
         }
-        m_buffer = std::make_unique<std::byte[]>(cap * elementSize);
-        m_elementSize = elementSize;
-        m_capacity = cap;
-        m_mask = cap - 1;
-    }
-
-    [[nodiscard]] std::size_t getCapacity() const noexcept { return m_capacity; }
-    [[nodiscard]] ElementSize getElementSize() const noexcept { return m_elementSize; }
-
-    /**
-     * @brief Producer: copies one record into the ring. Does not block.
-     * @param src elementSize bytes.
-     * @return false if the ring is full.
-     */
-    [[nodiscard]] bool tryPush(const void* src) noexcept {
-        assert(m_capacity > 0 && src != nullptr);
-        const std::size_t head = m_head.load(std::memory_order_relaxed);  // only producer writes head
-        if (head - m_cachedTail == m_capacity) {
-            m_cachedTail = m_tail.load(std::memory_order_acquire);
-            if (head - m_cachedTail == m_capacity) {
-                return false;
-            }
+        std::memcpy(buf, /*src=*/m_ringPtr->buf + (expSeq % m_capacity) * m_objSize, m_objSize);
+        if (__atomic_load_n(&m_ringPtr->tail, /*memorder=*/__ATOMIC_ACQUIRE) <= expSeq) {
+            cookie = expSeq;
+            return ReadStatus::OK;
         }
-        std::memcpy(slot(head), src, m_elementSize);
-        m_head.store(head + 1, std::memory_order_release);  // publish the record
-        return true;
+        cookie = head;
+        return ReadStatus::TOO_SLOW;
     }
 
-    /**
-     * @brief Consumer: copies the oldest record out and removes it. Does not block.
-     * @param dst Destination of elementSize bytes.
-     * @return false if the ring is empty.
-     */
-    [[nodiscard]] bool tryPop(void* dst) noexcept {
-        assert(m_capacity > 0 && dst != nullptr);
-        const std::size_t tail = m_tail.load(std::memory_order_relaxed);  // only consumer writes tail
-        if (tail == m_cachedHead) {
-            m_cachedHead = m_head.load(std::memory_order_acquire);
-            if (tail == m_cachedHead) {
-                return false;
-            }
+    template <typename TFunc>
+    ReadStatus read(Cookie& cookie, const TFunc& copyOut) const noexcept(noexcept(copyOut(nullptr))) {
+        assert(isInitialized());
+        const std::int64_t expSeq = cookie + 1;
+        const std::int64_t head = __atomic_load_n(&m_ringPtr->head, /*memorder=*/__ATOMIC_ACQUIRE);
+        if (expSeq > head) {
+            return ReadStatus::NO_DATA;
         }
-        std::memcpy(dst, slot(tail), m_elementSize);
-        m_tail.store(tail + 1, std::memory_order_release);  // free the slot
-        return true;
+        copyOut(static_cast<const void*>(m_ringPtr->buf + (expSeq % m_capacity) * m_objSize));
+        if (__atomic_load_n(&m_ringPtr->tail, /*memorder=*/__ATOMIC_ACQUIRE) <= expSeq) {
+            cookie = expSeq;
+            return ReadStatus::OK;
+        }
+        cookie = head - 1;
+        return ReadStatus::TOO_SLOW;
     }
-
-    /** @return Number of records currently stored. Exact when called from the producer or consumer. */
-    [[nodiscard]] std::size_t size() const noexcept {
-        const std::size_t head = m_head.load(std::memory_order_acquire);
-        const std::size_t tail = m_tail.load(std::memory_order_acquire);
-        return head - tail;
-    }
-
-    [[nodiscard]] bool empty() const noexcept { return size() == 0; }
 
 private:
-    [[nodiscard]] std::byte* slot(std::size_t index) noexcept {
-        return m_buffer.get() + (index & m_mask) * m_elementSize;
-    }
+    struct Ring {
+        std::int32_t objSize;
+        std::int32_t capacity;
+        std::int64_t head;
+        std::int64_t tail;
+        char buf[];
+    };
 
-    // Producer-side line: head plus the producer's cached copy of tail.
-    alignas(kCacheLine) std::atomic<std::size_t> m_head{0};
-    std::size_t m_cachedTail = 0;
+    Ring* m_ringPtr = nullptr;
+    std::int32_t m_objSize;
+    std::int32_t m_capacity;
+    bool m_isMyBuffer;
 
-    // Consumer-side line: tail plus the consumer's cached copy of head.
-    alignas(kCacheLine) std::atomic<std::size_t> m_tail{0};
-    std::size_t m_cachedHead = 0;
+    void initRingBuf(std::int32_t objSize, std::int32_t capacity) noexcept;
+    void cleanup() noexcept;
 
-    // Read-mostly configuration.
-    std::unique_ptr<std::byte[]> m_buffer;
-    ElementSize m_elementSize = 0;
-    std::size_t m_capacity = 0;
-    std::size_t m_mask = 0;
+public:
+    static constexpr auto REQUIRED_STORAGE_ALIGNMENT = alignof(Ring);
 };
 
 }  // namespace muse2::util
