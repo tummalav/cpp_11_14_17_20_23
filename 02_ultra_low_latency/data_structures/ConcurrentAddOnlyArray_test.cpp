@@ -1,4 +1,4 @@
-// Tests for ConcurrentAddOnlyArray.hpp: single-threaded behaviour, lifetime, and a concurrent run.
+// Tests for ConcurrentAddOnlyArray.hpp: single-threaded behaviour, lifetime, copy, and a concurrent run.
 // Build: clang++ -std=c++2a -Wall -Wextra -Wpedantic -O2 -pthread ConcurrentAddOnlyArray_test.cpp -o concurrent_add_only_array_test
 
 #include "ConcurrentAddOnlyArray.hpp"
@@ -6,10 +6,11 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <thread>
 #include <vector>
 
-using muse2::util::ConcurrentAddOnlyArray;
+using muse2::ConcurrentAddOnlyArray;
 
 namespace {
 
@@ -23,69 +24,73 @@ void check(bool cond, const char* what) {
 }
 
 struct Item {
-    std::uint64_t value;
-    std::uint64_t check;  // always ~value
-    Item(std::uint64_t v) noexcept : value(v), check(~v) {}
+    std::uint64_t value{0};
+    std::uint64_t check{~std::uint64_t{0}};  // always ~value once constructed
+    Item() = default;
+    explicit Item(std::uint64_t v) noexcept : value(v), check(~v) {}
 };
 
-// Counts live instances, to verify the destructor destroys every constructed element.
+// Counts live instances, to verify construction, replacement, and destruction.
 struct Counted {
     static inline std::atomic<int> live{0};
-    int payload;
+    int payload{0};
+    Counted() noexcept { live.fetch_add(1, std::memory_order_relaxed); }
     explicit Counted(int p) noexcept : payload(p) { live.fetch_add(1, std::memory_order_relaxed); }
     Counted(const Counted& o) noexcept : payload(o.payload) { live.fetch_add(1, std::memory_order_relaxed); }
+    Counted& operator=(const Counted& o) noexcept = default;
     ~Counted() { live.fetch_sub(1, std::memory_order_relaxed); }
 };
 
 void testSingleThreaded() {
-    ConcurrentAddOnlyArray<Item> arr(4);
-    check(arr.capacity() == 4, "capacity");
+    ConcurrentAddOnlyArray<Item, 4> arr;
     check(arr.size() == 0, "starts empty");
-    check(arr.get(0) == nullptr, "get on empty array returns nullptr");
 
     for (std::uint64_t i = 0; i < 4; ++i) {
-        auto idx = arr.emplaceBack(i);
-        check(idx.has_value() && *idx == i, "sequential append returns sequential index");
+        check(arr.emplaceBack(i), "emplaceBack succeeds while capacity remains");
     }
     check(arr.size() == 4, "size after filling");
-    check(!arr.emplaceBack(99).has_value(), "append to full array returns nullopt");
+    check(!arr.emplaceBack(99), "emplaceBack on full array returns false");
     check(arr.size() == 4, "size stays at capacity after failed append");
 
-    for (std::uint64_t i = 0; i < 4; ++i) {
-        const Item* item = arr.get(i);
-        check(item != nullptr && item->value == i && item->check == ~i, "element contents");
-        check(arr.isReady(i), "published element is ready");
-    }
-    check(arr.get(4) == nullptr, "get past capacity returns nullptr");
-
-    // Pointers stay stable: no reallocation.
-    const Item* first = arr.get(0);
-    check(first == arr.get(0), "element address is stable");
+    Item lval(10);
+    check(!arr.pushBack(lval), "pushBack(T&) on full array returns false");
+    check(!arr.pushBack(Item(11)), "pushBack(T&&) on full array returns false");
 
     std::size_t visited = 0;
-    arr.forEachReady([&](std::size_t idx, const Item& item) {
-        check(item.value == idx, "forEachReady passes matching index and value");
+    arr.forEach([&](const Item& item) {
+        check(item.check == ~item.value, "element contents");
+        check(item.value == visited, "forEach visits in append order");
         ++visited;
     });
-    check(visited == 4, "forEachReady visits all published elements");
+    check(visited == 4, "forEach visits all published elements");
 }
 
-void testPushBackAndLifetime() {
+void testPushBackAndCopy() {
+    ConcurrentAddOnlyArray<Item, 8> arr;
+    Item a(1);
+    Item b(2);
+    check(arr.pushBack(a), "pushBack(T&) succeeds");
+    check(arr.pushBack(std::move(b)), "pushBack(T&&) succeeds");
+    check(arr.size() == 2, "size after two pushes");
+
+    ConcurrentAddOnlyArray<Item, 8> copy(arr);
+    check(copy.size() == 2, "copy constructor copies size");
+    std::uint64_t sum = 0;
+    copy.forEach([&](const Item& item) { sum += item.value; });
+    check(sum == 3, "copy constructor copies values");
+}
+
+void testLifetime() {
     {
-        ConcurrentAddOnlyArray<Counted> arr(8);
+        ConcurrentAddOnlyArray<Counted, 8> arr;
+        check(Counted::live.load() == 8, "all slots constructed up front");
+        arr.emplaceBack(7);
+        check(Counted::live.load() == 8, "emplaceBack replaces a slot without leaking");
         Counted c(42);
         arr.pushBack(c);
-        arr.emplaceBack(7);
-        check(Counted::live.load() == 3, "constructed elements are live (plus the local)");
-    }  // array destroyed
-    check(Counted::live.load() == 0, "destructor destroys every published element");
-
-    // Partially filled array: only constructed elements are destroyed.
-    {
-        ConcurrentAddOnlyArray<Counted> arr(16);
-        for (int i = 0; i < 5; ++i) arr.emplaceBack(i);
+        check(Counted::live.load() == 9, "pushBack copies into a slot: 8 slots plus the local");
     }
-    check(Counted::live.load() == 0, "partially filled array cleaned up");
+    check(Counted::live.load() == 0, "destructor destroys every slot");
 }
 
 void testConcurrentAppend() {
@@ -93,7 +98,7 @@ void testConcurrentAppend() {
     constexpr std::uint64_t kPerProducer = 100'000;
     constexpr std::size_t kCapacity = kProducers * kPerProducer;
 
-    ConcurrentAddOnlyArray<Item> arr(kCapacity);
+    auto arr = std::make_unique<ConcurrentAddOnlyArray<Item, kCapacity>>();
 
     std::vector<std::thread> producers;
     std::atomic<std::uint64_t> failedAppends{0};
@@ -101,7 +106,7 @@ void testConcurrentAppend() {
         producers.emplace_back([&arr, &failedAppends, p] {
             for (std::uint64_t i = 0; i < kPerProducer; ++i) {
                 const std::uint64_t tag = static_cast<std::uint64_t>(p) * kPerProducer + i;
-                if (!arr.emplaceBack(tag).has_value()) {
+                if (!arr->emplaceBack(tag)) {
                     failedAppends.fetch_add(1, std::memory_order_relaxed);
                 }
             }
@@ -115,7 +120,7 @@ void testConcurrentAppend() {
     for (int r = 0; r < 3; ++r) {
         readers.emplace_back([&] {
             while (!done.load(std::memory_order_acquire)) {
-                arr.forEachReady([&](std::size_t, const Item& item) {
+                arr->forEach([&](const Item& item) {
                     if (item.check != ~item.value) torn.store(true, std::memory_order_relaxed);
                 });
             }
@@ -127,23 +132,14 @@ void testConcurrentAppend() {
     for (auto& t : readers) t.join();
 
     check(failedAppends.load() == 0, "no append failed while capacity remained");
-    check(arr.size() == kCapacity, "size equals total appends");
+    check(arr->size() == kCapacity, "size equals total appends");
     check(!torn.load(), "readers never observed a partially built element");
 
     // Every tag appears exactly once: no lost or duplicated appends.
     std::vector<std::uint8_t> seen(kCapacity, 0);
-    bool allReady = true;
-    for (std::size_t i = 0; i < kCapacity; ++i) {
-        const Item* item = arr.get(i);
-        if (item == nullptr) {
-            allReady = false;
-            continue;
-        }
-        if (item->value < kCapacity) {
-            seen[item->value] += 1;
-        }
-    }
-    check(allReady, "all slots published");
+    arr->forEach([&](const Item& item) {
+        if (item.value < kCapacity) seen[item.value] += 1;
+    });
     bool exactlyOnce = true;
     for (auto c : seen) exactlyOnce = exactlyOnce && c == 1;
     check(exactlyOnce, "every append present exactly once");
@@ -155,14 +151,14 @@ void testFullUnderContention() {
     constexpr int kThreads = 6;
     constexpr int kAttemptsEach = 500;
 
-    ConcurrentAddOnlyArray<Item> arr(kCapacity);
+    auto arr = std::make_unique<ConcurrentAddOnlyArray<Item, kCapacity>>();
     std::atomic<std::size_t> successes{0};
 
     std::vector<std::thread> threads;
     for (int t = 0; t < kThreads; ++t) {
         threads.emplace_back([&arr, &successes, t] {
             for (int i = 0; i < kAttemptsEach; ++i) {
-                if (arr.emplaceBack(static_cast<std::uint64_t>(t * kAttemptsEach + i)).has_value()) {
+                if (arr->emplaceBack(static_cast<std::uint64_t>(t * kAttemptsEach + i))) {
                     successes.fetch_add(1, std::memory_order_relaxed);
                 }
             }
@@ -171,14 +167,15 @@ void testFullUnderContention() {
     for (auto& th : threads) th.join();
 
     check(successes.load() == kCapacity, "exactly capacity appends succeed under contention");
-    check(arr.size() == kCapacity, "size clamps to capacity");
+    check(arr->size() == kCapacity, "size clamps to capacity");
 }
 
 }  // namespace
 
 int main() {
     testSingleThreaded();
-    testPushBackAndLifetime();
+    testPushBackAndCopy();
+    testLifetime();
     testConcurrentAppend();
     testFullUnderContention();
 
