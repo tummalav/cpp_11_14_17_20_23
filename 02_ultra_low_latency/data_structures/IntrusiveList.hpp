@@ -319,4 +319,3 @@ private:
 };
 
 }  // namespace muse2::util
-
