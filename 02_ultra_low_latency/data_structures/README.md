@@ -21,6 +21,13 @@ component is a single self-contained `.hpp`, normally with a matching `_test.cpp
 | `Histogram.hpp` | Fixed-bucket histogram over `std::chrono` durations with lock-free recording, running min/max/avg, outlier counting, and `getBasicStats()` / `report()` with optional reset. Reconstructed from a partial transcription; `ASSUMPTION:` markers flag unverified parts. |
 | `SpinMutex.hpp` | Minimal test-and-test-and-set spinlock satisfying the `Lockable` requirements (drop-in for `std::mutex` with `std::scoped_lock`/`std::lock_guard`); used internally by `KeyIndexMap.hpp`. |
 
+## Dependencies
+
+`BinRingBuffer.hpp` and `ShmemRingBuffer.hpp` include `ShmemTypes.hpp` (placement
+tags `Local`, `SharedNew`, `SharedResume`, `SharedAttach`), which is not in this
+directory yet. `ShmemRingBuffer.hpp` also needs Boost.Interprocess, and
+`BinLVC.hpp` defines its own placement tags until `ShmemTypes.hpp` exists.
+
 ## Authorship
 
 Several components were rebuilt from partial or garbled source material (screen
