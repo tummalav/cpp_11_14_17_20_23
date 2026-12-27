@@ -32,6 +32,14 @@ sgx_hackerrank_problems/               Competitive programming / interview probl
 
 ---
 
+## Target Platform
+
+- **Primary target: GCC on RHEL 9 and RHEL 10.** All build instructions, flags, and fixes must work with `g++` on these systems (RHEL 9: `gcc-toolset-13` or newer for full C++20; RHEL 10: system GCC).
+- Local macOS/Homebrew clang builds are for convenience only; do not rely on Apple-specific paths (`/Library/Developer/...`, `/usr/local/opt/llvm`) in documented commands.
+- Use `-std=c++20 -Wall -Wextra -Wpedantic -O2 -pthread`; avoid clang-only flags and `-stdlib=libc++`.
+
+---
+
 ## Build System
 
 ### CMake (ASX OUCH plugin — root `CMakeLists.txt`)

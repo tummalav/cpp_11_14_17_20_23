@@ -2,7 +2,7 @@
 
 Header-only, low-latency data structures used as building blocks for the
 trading system in `02_ultra_low_latency/` and `03_trading_apps/`. Each
-component is a single self-contained `.hpp` with a matching `_test.cpp`.
+component is a single self-contained `.hpp`, normally with a matching `_test.cpp` (`BinRingBuffer` currently has none).
 
 | Component | Description |
 |---|---|
@@ -30,33 +30,28 @@ Design assumptions where the intent needed a decision are marked `ASSUMPTION:` i
 
 Each test is a standalone translation unit:
 
+Primary target is GCC on RHEL 9 and RHEL 10. RHEL 9 needs `gcc-toolset-13` (or
+newer) for full C++20; RHEL 10 ships a suitable system GCC.
+
 ```bash
-clang++ -std=c++20 -Wall -Wextra -Wpedantic -O2 -pthread \
+# RHEL 9 (run once per shell)
+source /opt/rh/gcc-toolset-13/enable
+
+g++ -std=c++20 -Wall -Wextra -Wpedantic -O2 -pthread \
     BinRingBuffer_test.cpp -o /tmp/binringbuffer_test
 /tmp/binringbuffer_test
 ```
 
-On this repo's primary dev machine, Apple's bundled clang (Command Line
-Tools) is too old for `<concepts>`/C++20; use Homebrew's LLVM instead:
-
 ```bash
-/usr/local/opt/llvm/bin/clang++ -std=c++20 \
-    -isysroot /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk \
-    -Wall -Wextra -Wpedantic -O2 -pthread \
+g++ -std=c++20 -Wall -Wextra -Wpedantic -O2 -pthread \
     FixedPrecisionFloat_test.cpp -o /tmp/fpf_test
+/tmp/fpf_test
 ```
 
-Tests that pull in more of libc++ (e.g. `<sstream>`, `<unordered_set>`, such as
-`FixedSizeString_test.cpp`) may fail to link against Homebrew LLVM's `clang++`
-with "symbol(s) not found" / missing vtable errors unless its own libc++ is
-selected explicitly:
-
 ```bash
-/usr/local/opt/llvm/bin/clang++ -std=c++20 -stdlib=libc++ \
-    -isysroot /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk \
-    -Wall -Wextra -Wpedantic -O2 -pthread \
-    -L/usr/local/opt/llvm/lib/c++ -Wl,-rpath,/usr/local/opt/llvm/lib/c++ \
+g++ -std=c++20 -Wall -Wextra -Wpedantic -O2 -pthread \
     FixedSizeString_test.cpp -o /tmp/fss_test
+/tmp/fss_test
 ```
 
 All tests pass with no warnings under these flags. The shared-memory and
