@@ -6,12 +6,12 @@ component is a single self-contained `.hpp`, normally with a matching `_test.cpp
 
 | Component | Description |
 |---|---|
-| `BinDisruptor.hpp` | Bounded MPMC ring buffer (Disruptor-style): writers CAS-claim slots and publish in order; readers are bounded by the slowest cursor. |
-| `BinLVC.hpp` | Lock-free, fixed-size last-value cache. One seqlock-protected slot per key; single writer per key, lock-free readers. |
-| `BinRingBuffer.hpp` | Bounded lock-free SPSC ring buffer with power-of-two capacity, cache-line-separated head/tail, and cached opposite-side indices. |
-| `ShmemRingBuffer.hpp` | POSIX shared-memory SPSC ring buffer (`shm_open`/`mmap`) for cross-process IPC, with header validation on attach. |
+| `BinDisruptor.hpp` | Bounded multi-writer ring buffer (Disruptor-style). Writers CAS-claim slots and publish in order, via non-blocking `tryWrite` or blocking `write`. Each reader has its own handle and cursor, and writers wait for the slowest reader. |
+| `BinLVC.hpp` | Lock-free, fixed-size last-value cache with one writer and many readers. Each slot is seqlock-protected. |
+| `BinRingBuffer.hpp` | Bounded, non-blocking multi-writer, multi-reader ring buffer of fixed-size binary objects. Writers claim slots with `fetch_add` and publish in order via a head CAS; readers use cookies and get `TOO_SLOW` when overwritten. |
+| `ShmemRingBuffer.hpp` | `BinRingBuffer` placed in a Boost.Interprocess shared-memory segment for cross-process IPC. A header (magic + client header) is validated on attach. Inherits `BinRingBuffer`'s multi-writer, multi-reader semantics. |
 | `ShmemLVC.hpp` | Shared-memory last-value cache: one writer process, read-only attachers, seqlock per key. |
-| `ConcurrentAddOnlyArray.hpp` | Fixed-capacity lock-free append-only array (`fetch_add` reservation + release-store publication). |
+| `ConcurrentAddOnlyArray.hpp` | Fixed-capacity, thread-safe append-only array. `pushBack` serializes writers with a mutex; readers load the size with acquire and only touch published elements. Not lock-free. |
 | `FixedPrecisionFloat.hpp` | Fixed-point decimal number (`mantissa / 10^EXP`) with a sentinel "undefined" value and tagged constructors. |
 | `IntrusiveList.hpp` | Intrusive doubly-linked list. Node type must inherit `IntrusiveList<T>::Hooks`; O(1) link/unlink, O(n) `size()`. |
 | `IntrusiveSList.hpp` | Intrusive singly-linked list. Node type must inherit `IntrusiveSList<T>::Hooks`; iterators hold a `T**` link-slot so unlink/insert are O(1) forward-only; `lowerBound()` supports keeping the list ordered. |
@@ -23,9 +23,11 @@ component is a single self-contained `.hpp`, normally with a matching `_test.cpp
 
 ## Authorship
 
-All components in this directory are original implementations by the author.
-They follow the conventions of `02_ultra_low_latency/lockfree/lockfree_shm_ring_buffers_ipc.cpp`.
-Design assumptions where the intent needed a decision are marked `ASSUMPTION:` in the header comments.
+Several components were rebuilt from partial or garbled source material (screen
+captures and OCR). Each header says so in its top comment. Parts that were not
+in the source are marked `ASSUMPTION:` or `NOT IN SOURCE` and must be checked
+against the original implementation before use. Conventions follow
+`02_ultra_low_latency/lockfree/lockfree_shm_ring_buffers_ipc.cpp`.
 
 ## Build
 
@@ -55,7 +57,8 @@ g++ -std=c++20 -Wall -Wextra -Wpedantic -O2 -pthread \
 /tmp/fss_test
 ```
 
-All tests pass with no warnings under these flags. The shared-memory and
+These flags are the intended test configuration. Results have not yet been
+re-verified on the RHEL/gcc target. The shared-memory and
 seqlock-based tests (`ShmemRingBuffer_test.cpp`, `ShmemLVC_test.cpp`,
 `BinLVC_test.cpp`) use a fork-based two-process run and/or repeated runs to
 catch intermittent concurrency failures, since ThreadSanitizer/AddressSanitizer
