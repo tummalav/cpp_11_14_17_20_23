@@ -23,10 +23,10 @@ component is a single self-contained `.hpp`, normally with a matching `_test.cpp
 
 ## Dependencies
 
-`BinRingBuffer.hpp` and `ShmemRingBuffer.hpp` include `ShmemTypes.hpp` (placement
-tags `Local`, `SharedNew`, `SharedResume`, `SharedAttach`), which is not in this
-directory yet. `ShmemRingBuffer.hpp` also needs Boost.Interprocess, and
-`BinLVC.hpp` defines its own placement tags until `ShmemTypes.hpp` exists.
+`BinRingBuffer.hpp` includes `ShmemTypes.hpp` (placement tags `Local`,
+`SharedNew`, `SharedResume`, `SharedAttach`), which is not in this directory yet.
+`BinLVC.hpp` defines its own `Local` and `SharedNew` tags for the same reason.
+`ShmemRingBuffer.hpp` needs Boost.Interprocess.
 
 ## Authorship
 
